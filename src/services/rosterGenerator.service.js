@@ -12,6 +12,7 @@ const getMonthDates = (month) => {
 
   const year = Number(match[1]);
   const monthNumber = Number(match[2]);
+
   const daysInMonth = new Date(Date.UTC(year, monthNumber, 0)).getUTCDate();
 
   return Array.from(
@@ -133,15 +134,15 @@ export const generateRosterOccurrences = async ({
     }
 
     const dates = getMonthDates(month);
+
     const firstDate = dates[0];
     const lastDate = dates[dates.length - 1];
 
     /*
-     * IMPORTANT:
-     * Always fetch ALL active members in the unit.
+     * Get ALL active members in the unit.
      *
-     * Previous month's assignments do not affect who is
-     * eligible for this month's roster.
+     * Every active member starts the new month
+     * with zero assignments.
      */
     const members = await Member.find({
       department: departmentId,
@@ -164,7 +165,8 @@ export const generateRosterOccurrences = async ({
     }
 
     /*
-     * Load events that overlap any day in the selected month.
+     * Load events that overlap any day in the
+     * selected month.
      */
     const events = await RosterEvent.find({
       department: departmentId,
@@ -176,11 +178,13 @@ export const generateRosterOccurrences = async ({
     }).lean();
 
     /*
-     * Build candidates first so recurring duties and event
-     * duties can be assigned together in chronological order.
+     * Build all recurring and event candidates first.
      */
     const candidates = [];
 
+    /*
+     * Recurring template duties.
+     */
     for (const date of dates) {
       const dayOfWeek = getDayOfWeek(date);
 
@@ -192,18 +196,26 @@ export const generateRosterOccurrences = async ({
         candidates.push({
           date,
           startTime: duty.startTime,
+
+          /*
+           * This identifies all occurrences of the
+           * same recurring duty.
+           */
+          dutyKey: `template:${String(duty._id)}`,
+
           occurrence: createOccurrence({
             item: duty,
             date,
             templateDutyId: duty._id,
           }),
+
           item: duty,
         });
       }
     }
 
     /*
-     * Add event-based duties.
+     * Event-based duties.
      */
     for (const event of events) {
       for (const date of dates) {
@@ -214,21 +226,30 @@ export const generateRosterOccurrences = async ({
         candidates.push({
           date,
           startTime: event.startTime,
+
+          /*
+           * All occurrences of the same event share
+           * the same duty key.
+           */
+          dutyKey: `event:${String(event._id)}`,
+
           occurrence: {
             ...createOccurrence({
               item: event,
               date,
               templateDutyId: null,
             }),
+
             eventId: event._id,
           },
+
           item: event,
         });
       }
     }
 
     /*
-     * Process all duties chronologically.
+     * Generate duties chronologically.
      */
     candidates.sort(
       (a, b) =>
@@ -237,58 +258,62 @@ export const generateRosterOccurrences = async ({
     );
 
     /*
-     * Every active member starts the new month with
-     * ZERO assignments.
-     *
-     * We intentionally do NOT populate these values from
-     * existingOccurrences.
-     *
-     * This means:
-     *
-     * November:
-     * John = 5 assignments
-     * Peter = 3 assignments
-     *
-     * December starts:
-     * John = 0
-     * Peter = 0
-     *
-     * Everyone gets a fresh start every month.
+     * Every active member starts the month with
+     * zero assignments.
      */
     const memberCounts = new Map(
       members.map((member) => [String(member._id), 0]),
     );
 
     /*
-     * These maps track assignments generated during
-     * THIS month's roster only.
+     * Tracks the last date each member was assigned
+     * ANY duty during this month's generation.
      */
     const lastAssignedDate = new Map();
+
+    /*
+     * Tracks the last role each member performed
+     * during this month's generation.
+     */
     const previousRoleByMember = new Map();
 
     /*
-     * Tracks assignments already created during this
-     * month's generation so overlapping duties can be
-     * prevented.
+     * NEW:
+     *
+     * Tracks when each member last performed each
+     * specific duty.
+     *
+     * Example:
+     *
+     * template:123:member:456 -> 2026-12-06
+     *
+     * This is what prevents someone from repeatedly
+     * getting the same weekly duty.
+     */
+    const lastDutyDateByMember = new Map();
+
+    /*
+     * Tracks assignments already generated this month.
+     *
+     * Used to prevent overlapping assignments.
      */
     const assignedSlots = [];
 
     /*
-     * existingOccurrences is intentionally not used here.
+     * Previous month's occurrences are intentionally
+     * NOT used.
      *
-     * Previous month's assignments must not affect the
-     * new month's member selection, assignment balance,
-     * role rotation, or availability.
+     * Every active member gets a fresh start every month.
      *
-     * We keep the parameter in the function signature for
-     * backwards compatibility with existing callers.
+     * We keep existingOccurrences in the function signature
+     * so existing callers do not need to change.
      */
     void existingOccurrences;
 
     const occurrences = [];
 
     /*
-     * Generate assignments for every candidate duty.
+     * Generate assignments.
      */
     for (const candidate of candidates) {
       const occurrence = candidate.occurrence;
@@ -297,15 +322,14 @@ export const generateRosterOccurrences = async ({
 
       for (const slot of roleSlots) {
         /*
-         * Find all active members who are eligible for
-         * this particular assignment.
+         * Find members who can perform this assignment.
          */
         const eligibleMembers = members.filter((member) => {
           const memberId = String(member._id);
 
           /*
-           * A member cannot fill two positions in the
-           * same occurrence.
+           * A member cannot take two positions
+           * in the same occurrence.
            */
           if (
             occurrence.assignments.some(
@@ -316,8 +340,7 @@ export const generateRosterOccurrences = async ({
           }
 
           /*
-           * Prevent overlapping assignments when the
-           * template setting requires it.
+           * Prevent overlapping assignments.
            */
           if (template.settings?.avoidOverlappingAssignments !== false) {
             const hasConflict = assignedSlots.some(
@@ -336,8 +359,7 @@ export const generateRosterOccurrences = async ({
         });
 
         /*
-         * No eligible member means the occurrence has
-         * a shortage.
+         * Nobody is available for this slot.
          */
         if (!eligibleMembers.length) {
           occurrence.needsAttention = true;
@@ -347,52 +369,122 @@ export const generateRosterOccurrences = async ({
         }
 
         /*
-         * Randomise ties first.
+         * Randomise the candidates first.
          *
-         * Then:
-         *
-         * 1. Prefer role rotation.
-         * 2. Prefer members with fewer assignments
-         *    during THIS month.
-         * 3. Prefer members who were assigned longer ago
-         *    during THIS month.
+         * The random order acts as a tie-breaker after
+         * the rotation/balance rules below.
          */
-        const rankedMembers = shuffle(eligibleMembers).sort((a, b) => {
+        const shuffledMembers = shuffle(eligibleMembers);
+
+        /*
+         * Rank the members.
+         *
+         * Priority:
+         *
+         * 1. Has NOT done this specific duty yet.
+         * 2. Has gone the longest since doing this duty.
+         * 3. Has fewer total assignments this month.
+         * 4. Has gone the longest since any assignment.
+         * 5. Random shuffle breaks remaining ties.
+         */
+        const rankedMembers = shuffledMembers.sort((a, b) => {
+          const aId = String(a._id);
+          const bId = String(b._id);
+
           /*
-           * Role rotation.
+           * ------------------------------------------------
+           * 1. SAME-DUTY ROTATION
+           * ------------------------------------------------
            *
-           * A member who did NOT perform this role
-           * previously during this month's generation
-           * gets priority.
+           * This is the most important rule.
+           *
+           * If John has never done this duty this month,
+           * John should beat someone who already did it.
+           */
+          if (template.settings?.balanceAssignments !== false) {
+            const aDutyKey = `${candidate.dutyKey}:member:${aId}`;
+
+            const bDutyKey = `${candidate.dutyKey}:member:${bId}`;
+
+            const aLastDutyDate = lastDutyDateByMember.get(aDutyKey) || null;
+
+            const bLastDutyDate = lastDutyDateByMember.get(bDutyKey) || null;
+
+            /*
+             * Neither member has done this duty.
+             *
+             * They remain tied and later rules decide.
+             */
+            if (!aLastDutyDate && !bLastDutyDate) {
+              // Continue to next ranking rule.
+            } else if (!aLastDutyDate) {
+
+            /*
+             * A has never done this duty.
+             * A gets priority.
+             */
+              return -1;
+            } else if (!bLastDutyDate) {
+
+            /*
+             * B has never done this duty.
+             * B gets priority.
+             */
+              return 1;
+            } else if (aLastDutyDate !== bLastDutyDate) {
+
+            /*
+             * Both have done this duty.
+             *
+             * The member who has gone longer without
+             * doing it gets priority.
+             *
+             * Earlier date = higher priority.
+             */
+              return aLastDutyDate.localeCompare(bLastDutyDate);
+            }
+          }
+
+          /*
+           * ------------------------------------------------
+           * 2. ROLE ROTATION
+           * ------------------------------------------------
            */
           if (template.settings?.rotateRoles !== false) {
             const aRoleScore = getRoleRotationScore({
-              memberId: String(a._id),
+              memberId: aId,
               roleName: slot.roleName,
               previousRoleByMember,
             });
 
             const bRoleScore = getRoleRotationScore({
-              memberId: String(b._id),
+              memberId: bId,
               roleName: slot.roleName,
               previousRoleByMember,
             });
 
+            /*
+             * 0 = did not recently perform role
+             * 1 = did recently perform role
+             *
+             * Lower is better.
+             */
             if (aRoleScore !== bRoleScore) {
               return aRoleScore - bRoleScore;
             }
           }
 
           /*
-           * Assignment balancing.
-           *
-           * IMPORTANT:
-           * memberCounts only contains assignments
-           * generated during the current month.
+           * ------------------------------------------------
+           * 3. OVERALL MONTHLY BALANCE
+           * ------------------------------------------------
            */
           if (template.settings?.balanceAssignments !== false) {
-            const countDifference =
-              memberCounts.get(String(a._id)) - memberCounts.get(String(b._id));
+            const aCount = memberCounts.get(aId) || 0;
+
+            const bCount = memberCounts.get(bId) || 0;
+
+            const countDifference = aCount - bCount;
 
             if (countDifference !== 0) {
               return countDifference;
@@ -400,15 +492,38 @@ export const generateRosterOccurrences = async ({
           }
 
           /*
-           * If assignment counts are equal, prefer the
-           * member whose most recent assignment was
-           * further in the past.
+           * ------------------------------------------------
+           * 4. LAST ASSIGNMENT DATE
+           * ------------------------------------------------
+           *
+           * If assignment counts are equal, prefer
+           * whoever has gone longer without ANY duty.
            */
-          const aLastDate = lastAssignedDate.get(String(a._id)) || '';
+          const aLastDate = lastAssignedDate.get(aId) || '';
 
-          const bLastDate = lastAssignedDate.get(String(b._id)) || '';
+          const bLastDate = lastAssignedDate.get(bId) || '';
 
-          return aLastDate.localeCompare(bLastDate);
+          if (aLastDate !== bLastDate) {
+            /*
+             * Empty date means the member has never
+             * been assigned this month.
+             */
+            if (!aLastDate) return -1;
+            if (!bLastDate) return 1;
+
+            return aLastDate.localeCompare(bLastDate);
+          }
+
+          /*
+           * ------------------------------------------------
+           * 5. RANDOM TIE-BREAKER
+           * ------------------------------------------------
+           *
+           * Since the array was shuffled before sorting,
+           * returning 0 preserves the random order when
+           * everything else is equal.
+           */
+          return 0;
         });
 
         const selectedMember = rankedMembers[0];
@@ -416,7 +531,7 @@ export const generateRosterOccurrences = async ({
         const selectedId = String(selectedMember._id);
 
         /*
-         * Add the assignment.
+         * Add assignment.
          */
         occurrence.assignments.push({
           member: selectedMember._id,
@@ -430,24 +545,18 @@ export const generateRosterOccurrences = async ({
         });
 
         /*
-         * IMPORTANT:
-         * Increment this month's assignment count.
-         *
-         * Without this, balanceAssignments cannot
-         * properly distribute assignments across all
-         * active members.
+         * Increment the member's assignment count
+         * for THIS month.
          */
-        memberCounts.set(selectedId, memberCounts.get(selectedId) + 1);
+        memberCounts.set(selectedId, (memberCounts.get(selectedId) || 0) + 1);
 
         /*
-         * Remember when this member was last assigned
-         * during this month's generation.
+         * Track their latest assignment date.
          */
         lastAssignedDate.set(selectedId, occurrence.date);
 
         /*
-         * Remember the role this member performed most
-         * recently during this month's generation.
+         * Track their latest role.
          */
         if (slot.roleName) {
           previousRoleByMember.set(
@@ -457,8 +566,18 @@ export const generateRosterOccurrences = async ({
         }
 
         /*
-         * Record the assignment so overlapping duties
-         * can be detected later in the month.
+         * Track their latest assignment to THIS
+         * SPECIFIC DUTY.
+         *
+         * This is the key to weekly rotation.
+         */
+        const dutyMemberKey = `${candidate.dutyKey}:member:${selectedId}`;
+
+        lastDutyDateByMember.set(dutyMemberKey, occurrence.date);
+
+        /*
+         * Record the assignment so overlapping
+         * duties can be detected.
          */
         assignedSlots.push({
           memberId: selectedId,
